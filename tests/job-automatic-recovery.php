@@ -30,3 +30,30 @@ $worker = new Process([PHP_BINARY,__DIR__.'/fixtures/release-worker.php','cms-jo
 $worker->run();$lost->refresh();
 releaseCheck($lost->status==='succeeded' && (int)$lost->attempt===2,'automatic retry reaches handler');
 $app->jobRunStore->finish((int)$live->id,(string)$live->execution_token,['status'=>'succeeded','dedup_active'=>null]);
+// A queued run whose message was acknowledged without a claim is woken exactly once.
+$orphan = $app->jobs->push('release.fixture');
+$waiting = $app->jobs->push('release.fixture');
+$fresh = $app->jobs->push('release.fixture');
+$messages = static function ($run) use ($db) {
+    return (int)(new Query())->from('{{%cms_queue}}')->where(['like', 'job', '%"runId":'.(int)$run->id.',%', false])->count('*', $db);
+};
+$db->createCommand()->delete('{{%cms_queue}}', ['like', 'job', '%"runId":'.(int)$orphan->id.',%', false])->execute();
+$db->createCommand()->delete('{{%cms_queue}}', ['like', 'job', '%"runId":'.(int)$fresh->id.',%', false])->execute();
+CmsJobRun::updateAll(['available_at' => time() - 1000, 'updated_at' => time() - 1000], ['id' => [$orphan->id, $waiting->id]]);
+releaseCheck($app->jobPublisher->hasMessage((int)$orphan->id, 'maintenance') === false
+    && $app->jobPublisher->hasMessage((int)$waiting->id, 'maintenance') === true
+    && $app->jobPublisher->hasMessage((int)$waiting->id, 'unknown-lane') === null, 'transport answers whether a run has a message');
+$recovered = $app->jobRunStore->recoverLostMessages();
+releaseCheck($recovered['republished'] === 1 && $messages($orphan) === 1 && $messages($waiting) === 1, 'lost message is republished once, a waiting message is left alone');
+releaseCheck($messages($fresh) === 0, 'a run inside the grace period is not touched');
+releaseCheck((new Query())->from('{{%cms_job_run_event}}')->where(['cms_job_run_id' => $orphan->id, 'level' => 'warning'])->exists($db), 'recovery leaves a warning in the run history');
+CmsJobRun::updateAll(['updated_at' => time() - 1000], ['id' => $orphan->id]);
+releaseCheck($app->jobRunStore->recoverLostMessages()['republished'] === 0 && $messages($orphan) === 1, 'second recovery does not duplicate the republished message');
+$worker = new Process([PHP_BINARY,__DIR__.'/fixtures/release-worker.php','cms-job/worker/reap'],null,null,null,15);
+$worker->run();
+releaseCheck($worker->getExitCode() === 0 && strpos($worker->getOutput(), 'потерянных сообщений восстановлено: 0') !== false, 'reap command reports lost-message recovery');
+foreach ([$orphan, $waiting, $fresh] as $run) { $app->jobs->cancel($run); }
+$db->createCommand()->delete('{{%cms_queue}}', ['or',
+    ['like', 'job', '%"runId":'.(int)$orphan->id.',%', false],
+    ['like', 'job', '%"runId":'.(int)$waiting->id.',%', false],
+])->execute();

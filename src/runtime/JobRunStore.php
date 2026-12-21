@@ -8,6 +8,7 @@
 
 namespace skeeks\cms\job\runtime;
 
+use skeeks\cms\job\contracts\JobMessageInspectorInterface;
 use skeeks\cms\job\contracts\JobPublisherInterface;
 use skeeks\cms\job\models\CmsJobRun;
 use skeeks\cms\job\models\CmsJobRunEvent;
@@ -287,6 +288,80 @@ class JobRunStore extends Component
 
             if ($affected === 1) {
                 $result[$run->cancel_requested_at ? 'cancelled' : 'timed_out']++;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Сколько секунд запуск должен ждать после срока и последнего изменения,
+     * прежде чем его проверят на потерянное сообщение.
+     */
+    public $lostMessageGrace = 900;
+
+    /**
+     * Вернуть сообщение запуску, который ждёт в очереди, а сообщения у него нет.
+     *
+     * Такая строка выглядит обычной ожидающей, но её никто не разбудит, а с
+     * активным ключом дедупликации она ещё и молча глушит все следующие
+     * постановки того же ресурса. Это не слепая перепубликация: сообщение
+     * создаётся, только если транспорт подтвердил, что его нет
+     * (`JobMessageInspectorInterface`), и только под блокировкой строки —
+     * параллельный захват либо дождётся нашей транзакции и получит лишнюю
+     * доставку уже работающего запуска (её штатно отбрасывает ограждение),
+     * либо сделает эту попытку пустой. Транспорт без такой проверки строки
+     * не трогает.
+     *
+     * @return array ['republished' => int]
+     */
+    public function recoverLostMessages(?int $graceSeconds = null, int $limit = 50): array
+    {
+        $result = ['republished' => 0];
+        if (!$this->publisher instanceof JobMessageInspectorInterface) {
+            return $result;
+        }
+
+        $border = time() - ($graceSeconds ?? (int)$this->lostMessageGrace);
+        $runs = CmsJobRun::find()
+            ->andWhere(['status' => CmsJobRun::STATUS_QUEUED])
+            ->andWhere(['<', 'available_at', $border])
+            ->andWhere(['<', 'updated_at', $border])
+            ->orderBy(['available_at' => SORT_ASC, 'id' => SORT_ASC])
+            ->limit($limit)
+            ->all();
+
+        foreach ($runs as $run) {
+            // Дешёвая проверка без блокировки: почти всегда сообщение на месте.
+            if ($this->publisher->hasMessage((int)$run->id, (string)$run->queue_name) !== false) {
+                continue;
+            }
+
+            $transaction = $this->db->beginTransaction();
+            try {
+                $affected = CmsJobRun::updateAll(['updated_at' => time()], [
+                    'id' => $run->id,
+                    'status' => CmsJobRun::STATUS_QUEUED,
+                    'updated_at' => $run->updated_at,
+                ]);
+                if ($affected !== 1
+                    || $this->publisher->hasMessage((int)$run->id, (string)$run->queue_name) !== false) {
+                    $transaction->rollBack();
+                    continue;
+                }
+
+                $this->publishRun($run, (string)$run->queue_name, 0);
+                $this->appendEvent((int)$run->id, [
+                    'level' => CmsJobRunEvent::LEVEL_WARNING,
+                    'stage' => $run->stage,
+                    'message' => 'Сообщение очереди было потеряно, доставка запрошена повторно.',
+                ]);
+                $transaction->commit();
+                $result['republished']++;
+                \Yii::warning("Запуск #{$run->id} ({$run->job_type}) ждал без сообщения в очереди '{$run->queue_name}'; сообщение создано заново.", 'skeeks/job/recovery');
+            } catch (\Throwable $e) {
+                $transaction->rollBack();
+                throw $e;
             }
         }
 

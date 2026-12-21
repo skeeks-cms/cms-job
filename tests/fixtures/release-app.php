@@ -58,6 +58,11 @@ $config = yii\helpers\ArrayHelper::merge(
     ]
 );
 unset($config['components']['authManager']);
+// The package registers schedules into cmsAgent only when cms-agent is installed; the
+// site config normally supplies its class, this package-only application does not.
+if (isset($config['components']['cmsAgent']) && !isset($config['components']['cmsAgent']['class'])) {
+    $config['components']['cmsAgent']['class'] = \skeeks\cms\agent\CmsAgentComponent::class;
+}
 foreach (array_keys($config['components']['jobQueueFactory']['queues']) as $lane) {
     $config['components']['jobRegistry']['types']['release.'.$lane] = [
         'type' => 'release.'.$lane, 'handler' => ReleaseFixtureHandler::class,

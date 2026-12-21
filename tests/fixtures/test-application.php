@@ -47,5 +47,9 @@ return static function (array $data): yii\console\Application {
         'dsn' => 'mysql:host=cmsjob-release-db;dbname='.$database,
         'username' => 'root', 'password' => '', 'charset' => 'utf8mb4',
     ];
+    // Package config adds cmsAgent jobs when cms-agent is installed; the site normally gives the class.
+    if (isset($config['components']['cmsAgent']) && !isset($config['components']['cmsAgent']['class'])) {
+        $config['components']['cmsAgent']['class'] = \skeeks\cms\agent\CmsAgentComponent::class;
+    }
     return new yii\console\Application($config);
 };

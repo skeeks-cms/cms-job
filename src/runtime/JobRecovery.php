@@ -29,6 +29,8 @@ final class JobRecovery
             return $registry->has($run->job_type) && $registry->get($run->job_type)->idempotent;
         });
         $result['released'] = \Yii::$app->jobLockManager->reapExpired();
+        // A queued row whose message vanished is never woken and keeps its dedup key.
+        $result += \Yii::$app->jobRunStore->recoverLostMessages();
         return $result;
     }
 }

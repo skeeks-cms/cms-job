@@ -8,6 +8,7 @@
 
 namespace skeeks\cms\job\transport\yii2queue;
 
+use skeeks\cms\job\contracts\JobMessageInspectorInterface;
 use skeeks\cms\job\contracts\JobPublisherInterface;
 use skeeks\cms\job\transport\JobTransportMessage;
 use yii\base\Component;
@@ -26,7 +27,7 @@ use yii\di\Instance;
  * Это свойство ломается при переходе на брокер вне базы (Redis, RabbitMQ):
  * там публикация не участвует в транзакции БД, и outbox придётся вводить.
  */
-class Yii2QueuePublisher extends Component implements JobPublisherInterface
+class Yii2QueuePublisher extends Component implements JobPublisherInterface, JobMessageInspectorInterface
 {
     /**
      * @var QueueFactory|string|array
@@ -76,5 +77,32 @@ class Yii2QueuePublisher extends Component implements JobPublisherInterface
     public function supports(string $queue): bool
     {
         return $this->factory->has($queue);
+    }
+
+    /**
+     * Сообщение DB-транспорта ищется по номеру запуска в JSON-конверте.
+     * Подтверждённые строки (done_at при deleteReleased = false) не считаются.
+     *
+     * @inheritdoc
+     */
+    public function hasMessage(int $runId, string $queue): ?bool
+    {
+        if (!$this->factory->has($queue)) {
+            return null;
+        }
+        $target = $this->factory->get($queue);
+        if (!$target instanceof \yii\queue\db\Queue
+            || !$target->serializer instanceof \yii\queue\serializers\JsonSerializer) {
+            return null;
+        }
+
+        return (new \yii\db\Query())
+            ->from($target->tableName)
+            ->where(['channel' => $target->channel, 'done_at' => null])
+            ->andWhere(['or',
+                ['like', 'job', '%"runId":'.$runId.',%', false],
+                ['like', 'job', '%"runId":'.$runId.'}%', false],
+            ])
+            ->exists($target->db);
     }
 }
